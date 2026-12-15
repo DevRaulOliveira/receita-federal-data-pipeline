@@ -1,0 +1,11 @@
+# Dados brutos da receita federal
+.venv/
+__pycache__/
+*.pyc
+.env
+.env.txt
+
+# Dados: ignora o conteúdo, mas mantém a estrutura de pastas
+data/**
+!data/**/
+!data/**/.gitkeep

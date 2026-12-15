@@ -1,0 +1,11 @@
+services:
+  app:
+    build: .
+    image: lgpd_dados:latest
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      DATA_DIR: /app/data
+    volumes:
+      - ./data:/app/data
