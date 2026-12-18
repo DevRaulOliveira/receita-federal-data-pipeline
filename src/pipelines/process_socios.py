@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import argparse
+import os
 from pathlib import Path
 import sys
+import tempfile
 from typing import Iterable
 
 import pandas as pd
@@ -15,6 +17,7 @@ from src.privacy.lgpd_protecao import protect_socios_dataframe
 
 
 DEFAULT_CHUNK_SIZE = 250_000
+MISSING_KEY_SENTINEL = "__MISSING__"
 
 SCHEMAS: dict[str, list[str]] = {
     "socios": [
@@ -42,7 +45,15 @@ SCHEMAS: dict[str, list[str]] = {
 }
 
 COMPOSITE_KEYS: dict[str, tuple[str, ...]] = {
-    "socios": ("cnpj_basico", "cpf_cnpj_socio", "nome_socio", "data_entrada_sociedade"),
+    "socios": (
+        "cnpj_basico",
+        "cpf_cnpj_socio",
+        "nome_socio",
+        "data_entrada_sociedade",
+        "identificador_socio",
+        "qualificacao_socio",
+        "faixa_etaria",
+    ),
     "emprecsv": ("cnpj_basico",),
 }
 
@@ -57,6 +68,49 @@ DEFAULT_PATTERNS: dict[str, str] = {
 }
 
 
+def _build_dedup_key(df: pd.DataFrame, key_cols: list[str]) -> pd.Series:
+    """Monta chave auxiliar determinística substituindo nulos/vazios por sentinela."""
+    normalized_parts = [
+        df[col].fillna(MISSING_KEY_SENTINEL).astype(str).str.strip().replace("", MISSING_KEY_SENTINEL)
+        for col in key_cols
+    ]
+    key_series = normalized_parts[0]
+    for part in normalized_parts[1:]:
+        key_series = key_series + "||" + part
+    return key_series
+
+
+def _deduplicate_by_key(df: pd.DataFrame, key_cols: Iterable[str]) -> pd.DataFrame:
+    """Aplica deduplicação mantendo o último registro sem alterar o schema final."""
+    valid_keys = [c for c in key_cols if c in df.columns]
+    if not valid_keys or df.empty:
+        return df.reset_index(drop=True)
+
+    deduped = df.copy()
+    deduped["_dedup_key"] = _build_dedup_key(deduped, valid_keys)
+    deduped = (
+        deduped.drop_duplicates(subset=["_dedup_key"], keep="last")
+        .drop(columns=["_dedup_key"])
+        .reset_index(drop=True)
+    )
+    return deduped
+
+
+def _deduplicate_output_final(df: pd.DataFrame, dataset: str, key_cols: Iterable[str]) -> pd.DataFrame:
+    """Trava final pós-LGPD para garantir ausência de duplicatas na chave antes do Parquet."""
+    valid_keys = [c for c in key_cols if c in df.columns]
+    if not valid_keys or df.empty:
+        return df.reset_index(drop=True)
+
+    if dataset == "socios" and "cpf_cnpj_socio" in df.columns:
+        non_null_mask = df["cpf_cnpj_socio"].notna()
+        non_null_dedup = df.loc[non_null_mask].drop_duplicates(subset=valid_keys, keep="last")
+        null_rows = df.loc[~non_null_mask]
+        return pd.concat([non_null_dedup, null_rows], ignore_index=True)
+
+    return df.drop_duplicates(subset=valid_keys, keep="last").reset_index(drop=True)
+
+
 def load_and_deduplicate(
     input_files: Iterable[Path],
     dataset: str = "socios",
@@ -64,7 +118,7 @@ def load_and_deduplicate(
     sep: str = ";",
     encoding: str = "latin1",
 ) -> pd.DataFrame:
-    """Lê arquivos brutos da Receita Federal em chunks e consolida mantendo o último registro."""
+    """Lê arquivos brutos em chunks, normaliza chaves e deduplica mantendo o último registro."""
     columns = SCHEMAS[dataset]
     key_cols = COMPOSITE_KEYS[dataset]
     consolidated = pd.DataFrame()
@@ -93,11 +147,42 @@ def load_and_deduplicate(
             else:
                 consolidated = pd.concat([consolidated, chunk], ignore_index=True)
 
-            valid_keys = [c for c in key_cols if c in consolidated.columns]
-            if valid_keys:
-                consolidated = consolidated.drop_duplicates(subset=valid_keys, keep="last")
+            consolidated = _deduplicate_by_key(consolidated, key_cols)
 
     return consolidated.reset_index(drop=True)
+
+
+def write_parquet_atomic(
+    df: pd.DataFrame,
+    output_path: Path,
+    compression: str = "snappy",
+) -> Path:
+    """Escreve Parquet via PyArrow em arquivo .tmp e renomeia atomicamente ao concluir."""
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            prefix=f".{output_path.stem}_",
+            suffix=".tmp",
+            dir=output_path.parent,
+            delete=False,
+        ) as tmp_file:
+            tmp_path = Path(tmp_file.name)
+
+        df.to_parquet(
+            tmp_path,
+            engine="pyarrow",
+            index=False,
+            compression=compression,
+        )
+        os.replace(tmp_path, output_path)
+        return output_path
+    except Exception:
+        if tmp_path is not None and tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def run_pipeline(
@@ -111,9 +196,7 @@ def run_pipeline(
     resolved_pattern = pattern or DEFAULT_PATTERNS[dataset]
     resolved_output = output_path or Path(f"data/processed/{dataset}.parquet")
 
-    raw_files = sorted(
-        p for p in resolved_raw_dir.rglob(resolved_pattern) if p.is_file()
-    )
+    raw_files = sorted(p for p in resolved_raw_dir.rglob(resolved_pattern) if p.is_file())
     if not raw_files:
         raise FileNotFoundError(
             f"Nenhum arquivo encontrado em '{resolved_raw_dir}' com o padrão '{resolved_pattern}'."
@@ -124,6 +207,9 @@ def run_pipeline(
         dataset=dataset,
         chunk_size=chunk_size,
     )
+
+    # Trava final de deduplicação antes da proteção LGPD
+    df_dedup = _deduplicate_by_key(df_dedup, COMPOSITE_KEYS[dataset])
 
     if dataset == "socios":
         hmac_cols = [c for c in ("cpf_cnpj_socio", "representante_legal") if c in df_dedup.columns]
@@ -140,9 +226,10 @@ def run_pipeline(
             anonymize_columns=(),
         )
 
-    resolved_output.parent.mkdir(parents=True, exist_ok=True)
-    df_output.to_parquet(resolved_output, index=False)
-    return resolved_output
+    # Trava final pós-LGPD antes da escrita atômica
+    df_output = _deduplicate_output_final(df_output, dataset=dataset, key_cols=COMPOSITE_KEYS[dataset])
+
+    return write_parquet_atomic(df_output, resolved_output)
 
 
 def main() -> None:
