@@ -2,11 +2,14 @@
 
 # Receita Federal Data Pipeline
 
+
+
 **🌐 Idioma / Language:** [Português](#pt) | [English](#en)
 
 ---
 
-<a id="pt"></a>
+<a id="pt"><img width="1909" height="1078" alt="Captura de tela de 2026-12-18 16-52-54" src="https://github.com/user-attachments/assets/338889e6-f176-4ec9-bb67-5ae7543d1066" />
+</a>
 
 ## 🇧🇷 Português
 
