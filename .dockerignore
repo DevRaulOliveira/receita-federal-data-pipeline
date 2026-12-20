@@ -3,8 +3,10 @@
 .venv
 __pycache__
 *.pyc
+.pytest_cache
 .env
 .env.txt
 data
+tests
 docs
 *.md

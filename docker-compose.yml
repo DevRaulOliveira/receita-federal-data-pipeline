@@ -9,3 +9,4 @@ services:
       DATA_DIR: /app/data
     volumes:
       - ./data:/app/data
+    command: ["--dataset", "socios"]
